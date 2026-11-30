@@ -109,6 +109,7 @@ impl KubePod {
             rc += cs.restart_count;
           });
         }
+        // TODO: while the pod is initializing, kubectl also adds the restarts of regular init containers
         if let Some(ics) = status.init_container_statuses.as_ref() {
           ics
             .iter()
