@@ -1,8 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{
-  Container, ContainerPort, ContainerState, ContainerStateWaiting, ContainerStatus, Pod, PodSpec,
-  PodStatus,
+  Container, ContainerPort, ContainerState, ContainerStatus, Pod, PodStatus,
 };
 use ratatui::{
   layout::Rect,
@@ -89,7 +88,15 @@ impl KubePod {
       .as_ref()
       .map(|spec| spec.containers.clone())
       .unwrap_or_default();
-    let ready_total = main_containers.len() as i32;
+    let init_specs = pod
+      .spec
+      .as_ref()
+      .and_then(|spec| spec.init_containers.as_ref())
+      .map(Vec::as_slice)
+      .unwrap_or(&[]);
+    // native sidecars (init containers with restartPolicy Always) count as running containers
+    let sidecar_total = init_specs.iter().filter(|c| is_sidecar(c)).count() as i32;
+    let ready_total = main_containers.len() as i32 + sidecar_total;
     let (status, cr, restarts, ready_count, containers) = match &pod.status {
       Some(status) => {
         let (mut cr, mut rc) = (0, 0);
@@ -101,6 +108,21 @@ impl KubePod {
             }
             rc += cs.restart_count;
           });
+        }
+        if let Some(ics) = status.init_container_statuses.as_ref() {
+          ics
+            .iter()
+            .filter(|cs| {
+              init_specs
+                .iter()
+                .any(|c| c.name == cs.name && is_sidecar(c))
+            })
+            .for_each(|cs| {
+              if cs.ready {
+                cr += 1;
+              }
+              rc += cs.restart_count;
+            });
         }
 
         let mut containers: Vec<KubeContainer> = main_containers
@@ -116,13 +138,7 @@ impl KubePod {
           })
           .collect();
 
-        let mut init_containers: Vec<KubeContainer> = pod
-          .spec
-          .as_ref()
-          .unwrap_or(&PodSpec::default())
-          .init_containers
-          .as_ref()
-          .unwrap_or(&vec![])
+        let mut init_containers: Vec<KubeContainer> = init_specs
           .iter()
           .map(|c| {
             KubeContainer::from_api(
@@ -145,6 +161,7 @@ impl KubePod {
             .as_ref()
             .map(|c_stats| c_stats.len() as i32)
             .unwrap_or_default()
+            + sidecar_total
         } else {
           ready_total
         };
@@ -612,46 +629,43 @@ fn get_status(stat: &PodStatus, pod: &Pod) -> String {
   // get int container status
   let status = match &stat.init_container_statuses {
     Some(ics) => {
+      let init_specs = pod
+        .spec
+        .as_ref()
+        .and_then(|ps| ps.init_containers.as_ref())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
       for (i, cs) in ics.iter().enumerate() {
-        let c_status = match &cs.state {
-          Some(s) => {
-            if let Some(st) = &s.terminated {
-              if st.exit_code == 0 {
-                "".into()
-              } else if st.reason.as_ref().unwrap_or(&String::default()).is_empty() {
-                format!("Init:{}", st.reason.as_ref().unwrap())
-              } else if st.signal.unwrap_or_default() != 0 {
-                format!("Init:Signal:{}", st.signal.unwrap())
-              } else {
-                format!("Init:ExitCode:{}", st.exit_code)
-              }
-            } else if is_pod_init(s.waiting.clone()) {
-              format!(
-                "Init:{}",
-                s.waiting
-                  .as_ref()
-                  .unwrap()
-                  .reason
-                  .as_ref()
-                  .unwrap_or(&String::default())
-              )
-            } else {
-              format!(
-                "Init:{}/{}",
-                i,
-                pod
-                  .spec
-                  .as_ref()
-                  .and_then(|ps| ps.init_containers.as_ref().map(|pic| pic.len()))
-                  .unwrap_or(0)
-              )
-            }
-          }
-          None => "".into(),
-        };
-        if !c_status.is_empty() {
-          return c_status;
+        let Some(s) = &cs.state else { continue };
+        if s.terminated.as_ref().is_some_and(|st| st.exit_code == 0) {
+          continue;
         }
+        // a started native sidecar runs alongside the app containers
+        if cs.started == Some(true)
+          && init_specs
+            .iter()
+            .any(|c| c.name == cs.name && is_sidecar(c))
+        {
+          continue;
+        }
+        if let Some(st) = &s.terminated {
+          return match st.reason.as_ref().filter(|r| !r.is_empty()) {
+            Some(reason) => format!("Init:{reason}"),
+            None if st.signal.unwrap_or_default() != 0 => {
+              format!("Init:Signal:{}", st.signal.unwrap_or_default())
+            }
+            None => format!("Init:ExitCode:{}", st.exit_code),
+          };
+        }
+        if let Some(reason) = s
+          .waiting
+          .as_ref()
+          .and_then(|w| w.reason.as_ref())
+          .filter(|r| !r.is_empty() && *r != "PodInitializing")
+        {
+          return format!("Init:{reason}");
+        }
+        return format!("Init:{}/{}", i, init_specs.len());
       }
       status
     }
@@ -711,9 +725,8 @@ fn get_status(stat: &PodStatus, pod: &Pod) -> String {
   "Terminating".into()
 }
 
-fn is_pod_init(sw: Option<ContainerStateWaiting>) -> bool {
-  sw.map(|w| w.reason.unwrap_or_default() != "PodInitializing")
-    .unwrap_or_default()
+fn is_sidecar(c: &Container) -> bool {
+  c.restart_policy.as_deref() == Some("Always")
 }
 
 fn get_container_ports(ports_ref: &Option<Vec<ContainerPort>>) -> Option<String> {
@@ -742,7 +755,12 @@ fn get_container_ports(ports_ref: &Option<Vec<ContainerPort>>) -> Option<String>
 mod tests {
   use super::*;
   use crate::app::test_utils::*;
-  use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+  use k8s_openapi::{
+    api::core::v1::{
+      ContainerStateRunning, ContainerStateTerminated, ContainerStateWaiting, PodSpec,
+    },
+    apimachinery::pkg::apis::meta::v1::ObjectMeta,
+  };
 
   #[test]
   fn test_get_container_title() {
@@ -1125,5 +1143,210 @@ mod tests {
 
     assert_eq!(pod.ready, (0, 1));
     assert_eq!(pod.status, "Pending");
+  }
+
+  fn sidecar_pod_spec() -> PodSpec {
+    PodSpec {
+      containers: vec![Container {
+        name: "main".into(),
+        image: Some("busybox".into()),
+        ..Default::default()
+      }],
+      init_containers: Some(vec![
+        Container {
+          name: "init-once".into(),
+          image: Some("busybox".into()),
+          ..Default::default()
+        },
+        Container {
+          name: "sidecar".into(),
+          image: Some("busybox".into()),
+          restart_policy: Some("Always".into()),
+          ..Default::default()
+        },
+      ]),
+      ..Default::default()
+    }
+  }
+
+  fn pod_with(spec: PodSpec, status: PodStatus) -> Pod {
+    Pod {
+      metadata: ObjectMeta {
+        name: Some("sidecar-pod".into()),
+        namespace: Some("default".into()),
+        ..Default::default()
+      },
+      spec: Some(spec),
+      status: Some(status),
+    }
+  }
+
+  #[test]
+  fn test_native_sidecar_running_pod_counts_sidecar() {
+    let pod = pod_with(
+      sidecar_pod_spec(),
+      PodStatus {
+        phase: Some("Running".into()),
+        init_container_statuses: Some(vec![
+          ContainerStatus {
+            name: "init-once".into(),
+            ready: true,
+            state: Some(ContainerState {
+              terminated: Some(ContainerStateTerminated {
+                exit_code: 0,
+                ..Default::default()
+              }),
+              ..Default::default()
+            }),
+            ..Default::default()
+          },
+          ContainerStatus {
+            name: "sidecar".into(),
+            ready: true,
+            started: Some(true),
+            restart_count: 1,
+            state: Some(ContainerState {
+              running: Some(ContainerStateRunning::default()),
+              ..Default::default()
+            }),
+            ..Default::default()
+          },
+        ]),
+        container_statuses: Some(vec![ContainerStatus {
+          name: "main".into(),
+          ready: true,
+          restart_count: 2,
+          state: Some(ContainerState {
+            running: Some(ContainerStateRunning::default()),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    let pod = KubePod::from(pod);
+
+    assert_eq!(pod.status, "Running");
+    assert_eq!(pod.ready, (2, 2));
+    assert_eq!(pod.restarts, 3);
+  }
+
+  #[test]
+  fn test_native_sidecar_not_started_shows_init_progress() {
+    let pod = pod_with(
+      sidecar_pod_spec(),
+      PodStatus {
+        phase: Some("Pending".into()),
+        init_container_statuses: Some(vec![
+          ContainerStatus {
+            name: "init-once".into(),
+            ready: true,
+            state: Some(ContainerState {
+              terminated: Some(ContainerStateTerminated {
+                exit_code: 0,
+                ..Default::default()
+              }),
+              ..Default::default()
+            }),
+            ..Default::default()
+          },
+          ContainerStatus {
+            name: "sidecar".into(),
+            ready: false,
+            started: Some(false),
+            state: Some(ContainerState {
+              waiting: Some(ContainerStateWaiting::default()),
+              ..Default::default()
+            }),
+            ..Default::default()
+          },
+        ]),
+        container_statuses: Some(vec![ContainerStatus {
+          name: "main".into(),
+          ready: false,
+          state: Some(ContainerState {
+            waiting: Some(ContainerStateWaiting {
+              reason: Some("PodInitializing".into()),
+              ..Default::default()
+            }),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    let pod = KubePod::from(pod);
+
+    assert_eq!(pod.status, "Init:1/2");
+    assert_eq!(pod.ready, (0, 2));
+  }
+
+  #[test]
+  fn test_failed_init_container_status_uses_terminated_reason() {
+    let pod = pod_with(
+      PodSpec {
+        init_containers: Some(vec![Container {
+          name: "init-once".into(),
+          image: Some("busybox".into()),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+      PodStatus {
+        phase: Some("Pending".into()),
+        init_container_statuses: Some(vec![ContainerStatus {
+          name: "init-once".into(),
+          ready: false,
+          state: Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+              exit_code: 1,
+              reason: Some("Error".into()),
+              ..Default::default()
+            }),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(KubePod::from(pod).status, "Init:Error");
+  }
+
+  #[test]
+  fn test_failed_init_container_without_reason_uses_exit_code() {
+    let pod = pod_with(
+      PodSpec {
+        init_containers: Some(vec![Container {
+          name: "init-once".into(),
+          image: Some("busybox".into()),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+      PodStatus {
+        phase: Some("Pending".into()),
+        init_container_statuses: Some(vec![ContainerStatus {
+          name: "init-once".into(),
+          ready: false,
+          state: Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+              exit_code: 2,
+              ..Default::default()
+            }),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(KubePod::from(pod).status, "Init:ExitCode:2");
   }
 }
