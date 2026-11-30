@@ -112,11 +112,7 @@ impl KubePod {
         if let Some(ics) = status.init_container_statuses.as_ref() {
           ics
             .iter()
-            .filter(|cs| {
-              init_specs
-                .iter()
-                .any(|c| c.name == cs.name && is_sidecar(c))
-            })
+            .filter(|cs| is_sidecar_status(init_specs, cs))
             .for_each(|cs| {
               if cs.ready {
                 cr += 1;
@@ -641,11 +637,7 @@ fn get_status(stat: &PodStatus, pod: &Pod) -> String {
           continue;
         }
         // a started native sidecar runs alongside the app containers
-        if cs.started == Some(true)
-          && init_specs
-            .iter()
-            .any(|c| c.name == cs.name && is_sidecar(c))
-        {
+        if cs.started == Some(true) && is_sidecar_status(init_specs, cs) {
           continue;
         }
         if let Some(st) = &s.terminated {
@@ -727,6 +719,12 @@ fn get_status(stat: &PodStatus, pod: &Pod) -> String {
 
 fn is_sidecar(c: &Container) -> bool {
   c.restart_policy.as_deref() == Some("Always")
+}
+
+fn is_sidecar_status(init_specs: &[Container], cs: &ContainerStatus) -> bool {
+  init_specs
+    .iter()
+    .any(|c| c.name == cs.name && is_sidecar(c))
 }
 
 fn get_container_ports(ports_ref: &Option<Vec<ContainerPort>>) -> Option<String> {
@@ -1172,12 +1170,23 @@ mod tests {
   fn pod_with(spec: PodSpec, status: PodStatus) -> Pod {
     Pod {
       metadata: ObjectMeta {
-        name: Some("sidecar-pod".into()),
+        name: Some("test-pod".into()),
         namespace: Some("default".into()),
         ..Default::default()
       },
       spec: Some(spec),
       status: Some(status),
+    }
+  }
+
+  fn single_init_pod_spec() -> PodSpec {
+    PodSpec {
+      init_containers: Some(vec![Container {
+        name: "init-once".into(),
+        image: Some("busybox".into()),
+        ..Default::default()
+      }]),
+      ..Default::default()
     }
   }
 
@@ -1288,14 +1297,7 @@ mod tests {
   #[test]
   fn test_failed_init_container_status_uses_terminated_reason() {
     let pod = pod_with(
-      PodSpec {
-        init_containers: Some(vec![Container {
-          name: "init-once".into(),
-          image: Some("busybox".into()),
-          ..Default::default()
-        }]),
-        ..Default::default()
-      },
+      single_init_pod_spec(),
       PodStatus {
         phase: Some("Pending".into()),
         init_container_statuses: Some(vec![ContainerStatus {
@@ -1321,14 +1323,7 @@ mod tests {
   #[test]
   fn test_failed_init_container_without_reason_uses_exit_code() {
     let pod = pod_with(
-      PodSpec {
-        init_containers: Some(vec![Container {
-          name: "init-once".into(),
-          image: Some("busybox".into()),
-          ..Default::default()
-        }]),
-        ..Default::default()
-      },
+      single_init_pod_spec(),
       PodStatus {
         phase: Some("Pending".into()),
         init_container_statuses: Some(vec![ContainerStatus {
@@ -1348,5 +1343,54 @@ mod tests {
     );
 
     assert_eq!(KubePod::from(pod).status, "Init:ExitCode:2");
+  }
+
+  #[test]
+  fn test_failed_init_container_with_signal_shows_signal() {
+    let pod = pod_with(
+      single_init_pod_spec(),
+      PodStatus {
+        phase: Some("Pending".into()),
+        init_container_statuses: Some(vec![ContainerStatus {
+          name: "init-once".into(),
+          ready: false,
+          state: Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+              exit_code: 143,
+              signal: Some(15),
+              ..Default::default()
+            }),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(KubePod::from(pod).status, "Init:Signal:15");
+  }
+
+  #[test]
+  fn test_running_plain_init_container_started_flag_does_not_skip_it() {
+    let pod = pod_with(
+      single_init_pod_spec(),
+      PodStatus {
+        phase: Some("Pending".into()),
+        init_container_statuses: Some(vec![ContainerStatus {
+          name: "init-once".into(),
+          ready: false,
+          started: Some(true),
+          state: Some(ContainerState {
+            running: Some(ContainerStateRunning::default()),
+            ..Default::default()
+          }),
+          ..Default::default()
+        }]),
+        ..Default::default()
+      },
+    );
+
+    assert_eq!(KubePod::from(pod).status, "Init:0/1");
   }
 }
