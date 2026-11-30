@@ -1,10 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [2.1.2] - 2026-11-30
 
 ### Fixed
 
 - Pods with native sidecar containers (init containers with `restartPolicy: Always`) now show as `Running` instead of `Init:x/y`, and the ready and restart counts include the sidecars, matching `kubectl`. Failed init containers now show the right `Init:<reason>` or `Init:ExitCode:<code>` status. [#571](https://github.com/kdash-rs/kdash/issues/571)
+
+### Changed
+
+- Updated dependencies: async-trait, base64, clap, dirs, futures, kubectl-view-allocations, log, rand, serde, serde_json, serde-saphyr, and tokio-stream to their latest versions.
 
 ## [2.1.1] - 2026-07-22
 
