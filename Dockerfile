@@ -16,8 +16,8 @@ RUN rm -r src
 # Copy actual source files and Build the app binary
 COPY src ./src
 COPY assets ./assets
-# remove previous deps
-RUN rm ./target/x86_64-unknown-linux-musl/release/deps/kdash*
+# remove the placeholder kdash build so the real sources rebuild (works with any cargo target layout)
+RUN cargo clean --release --target x86_64-unknown-linux-musl -p kdash
 
 RUN --mount=type=cache,target=/volume/target \
     --mount=type=cache,target=/root/.cargo/registry \
