@@ -75,7 +75,7 @@ kube = { version = "4.2.0", default-features = false, features = [
 k8s-openapi = { version = "0.28.0", default-features = false, features = [
     "earliest",
 ] }
-notify = { version = "8", default-features = false, features = [
+notify = { version = "9", default-features = false, features = [
     "macos_fsevent",
 ] }
 base64 = "0.23.1"
