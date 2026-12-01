@@ -59,10 +59,12 @@ Gold and Silver tiers are open for [Sponsors](https://github.com/sponsors/deepu1
 ### Homebrew (Mac & Linux)
 
 ```bash
-brew tap kdash-rs/kdash
 brew install kdash
+```
 
-# If you need to be more specific, use:
+If the official formula lags behind, use our own tap as a backup:
+
+```bash
 brew install kdash-rs/kdash/kdash
 ```
 
