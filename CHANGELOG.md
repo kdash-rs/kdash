@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- Updated rustls-webpki and webpki-roots to releases that no longer trust the distrusted emSign certificate paths described in [RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381.html) and [RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html).
+
 ## [2.1.2] - 2026-11-30
 
 ### Fixed
